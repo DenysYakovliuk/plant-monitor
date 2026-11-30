@@ -30,6 +30,8 @@ ALERT_COOLDOWN = timedelta(minutes=cooldown_minutes)
 last_soil_alert = datetime.min
 last_light_alert = datetime.min
 
+state_lock = threading.Lock()
+
 DB_NAME = os.getenv("DB_NAME", "plant_monitor.db")
 
 latest_metrics = {
@@ -66,9 +68,13 @@ def init_db():
         conn.commit()
 
         cursor.execute("SELECT value FROM settings WHERE key = 'light_start_hour'")
-        alert_start_hour = int(cursor.fetchone()[0])
+        start_val = int(cursor.fetchone()[0])
         cursor.execute("SELECT value FROM settings WHERE key = 'light_end_hour'")
-        alert_end_hour = int(cursor.fetchone()[0])
+        end_val = int(cursor.fetchone()[0])
+
+    with state_lock:
+        alert_start_hour = start_val
+        alert_end_hour = end_val
 
 def update_alert_hours_in_db(start_hour: int, end_hour: int):
     global alert_start_hour, alert_end_hour
@@ -77,8 +83,9 @@ def update_alert_hours_in_db(start_hour: int, end_hour: int):
         cursor.execute("UPDATE settings SET value = ? WHERE key = 'light_start_hour'", (str(start_hour),))
         cursor.execute("UPDATE settings SET value = ? WHERE key = 'light_end_hour'", (str(end_hour),))
         conn.commit()
-    alert_start_hour = start_hour
-    alert_end_hour = end_hour
+    with state_lock:
+        alert_start_hour = start_hour
+        alert_end_hour = end_hour
 
 def save_metric_to_db(display_time, temp, hum, soil, light):
     with sqlite3.connect(DB_NAME) as conn:
@@ -167,17 +174,18 @@ STATUS_KEYBOARD = {
 }
 
 def handle_telegram_command(chat_id: str, text: str):
-    global alert_start_hour, alert_end_hour
     text = text.strip()
 
     if text.startswith("/status") or text == "📊 Отримати статус":
+        with state_lock:
+            metrics_snapshot = dict(latest_metrics)
         msg = (
             f"🌿 <b>Поточний стан рослини:</b>\n\n"
-            f"🌡 <b>Температура повітря:</b> {latest_metrics['temperature']} °C\n"
-            f"💧 <b>Вологість повітря:</b> {latest_metrics['humidity']} %\n"
-            f"🌱 <b>Вологість ґрунту:</b> {latest_metrics['soil_moisture']} %\n"
-            f"☀️ <b>Рівень освітленості:</b> {latest_metrics['light_level']} %\n\n"
-            f"🕒 <i>Оновлено: {latest_metrics['last_updated']}</i>"
+            f"🌡 <b>Температура повітря:</b> {metrics_snapshot['temperature']} °C\n"
+            f"💧 <b>Вологість повітря:</b> {metrics_snapshot['humidity']} %\n"
+            f"🌱 <b>Вологість ґрунту:</b> {metrics_snapshot['soil_moisture']} %\n"
+            f"☀️ <b>Рівень освітленості:</b> {metrics_snapshot['light_level']} %\n\n"
+            f"🕒 <i>Оновлено: {metrics_snapshot['last_updated']}</i>"
         )
         send_telegram_alert(msg, target_chat_id=chat_id, reply_markup=STATUS_KEYBOARD)
 
@@ -195,8 +203,11 @@ def handle_telegram_command(chat_id: str, text: str):
         send_telegram_alert(welcome_msg, target_chat_id=chat_id, reply_markup=STATUS_KEYBOARD)
 
     elif text == "⏰ Години сповіщень" or text == "/hours" or text == "/set_hours":
+        with state_lock:
+            start_h = alert_start_hour
+            end_h = alert_end_hour
         msg = (
-            f"⏰ <b>Поточні години сповіщень:</b> з {alert_start_hour:02d}:00 до {alert_end_hour:02d}:00\n\n"
+            f"⏰ <b>Поточні години сповіщень:</b> з {start_h:02d}:00 до {end_h:02d}:00\n\n"
             f"Сповіщення про вологість ґрунту та освітленість надсилаються лише в цьому інтервалі.\n\n"
             f"Щоб змінити, відправте команду: <code>/set_hours ПОЧАТОК КІНЕЦЬ</code>\n"
             f"<i>Приклад:</i> <code>/set_hours 8 20</code> (з 08:00 до 20:00)"
@@ -213,7 +224,7 @@ def handle_telegram_command(chat_id: str, text: str):
                 if 0 <= start_h <= 23 and 0 <= end_h <= 24:
                     end_saved = 0 if end_h == 24 else end_h
                     update_alert_hours_in_db(start_h, end_saved)
-                    
+
                     if start_h == end_saved or (start_h == 0 and end_h == 24):
                         msg = "✅ Години сповіщень оновлено:\n<b>Сповіщення активні цілодобово (24/7)</b>"
                     else:
@@ -236,7 +247,7 @@ def telegram_polling_loop():
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
             params = {"offset": last_update_id + 1, "timeout": 20}
             resp = requests.get(url, params=params, timeout=25)
-            
+
             if resp.status_code == 200:
                 updates = resp.json().get("result", [])
                 for update in updates:
@@ -254,7 +265,7 @@ def is_hour_in_alert_range(current_hour: int, start_h: int, end_h: int) -> bool:
 
     if start_h == end_norm or (start_h == 0 and end_h == 24):
         return True
-    
+
     if start_h < end_norm:
         return start_h <= current_hour < end_norm
     else:
@@ -266,47 +277,62 @@ def dashboard():
 
 @app.route('/api/metrics', methods=['POST'])
 def receive_metrics():
-    global latest_metrics, last_soil_alert, last_light_alert, alert_start_hour, alert_end_hour
-    data = request.get_json()
+    global last_soil_alert, last_light_alert
+    data = request.get_json() or {}
     now = datetime.now()
     time_str = now.strftime("%H:%M:%S")
 
-    latest_metrics["temperature"] = data.get("temperature", "--")
-    latest_metrics["humidity"] = data.get("humidity", "--")
-    latest_metrics["soil_moisture"] = data.get("soil_moisture", "--")
-    latest_metrics["light_level"] = data.get("light_level", "--")
-    latest_metrics["last_updated"] = time_str
+    with state_lock:
+        latest_metrics["temperature"] = data.get("temperature", "--")
+        latest_metrics["humidity"] = data.get("humidity", "--")
+        latest_metrics["soil_moisture"] = data.get("soil_moisture", "--")
+        latest_metrics["light_level"] = data.get("light_level", "--")
+        latest_metrics["last_updated"] = time_str
+        temp_raw = latest_metrics["temperature"]
+        hum_raw = latest_metrics["humidity"]
+        soil_raw = latest_metrics["soil_moisture"]
+        light_raw = latest_metrics["light_level"]
+        start_h = alert_start_hour
+        end_h = alert_end_hour
 
     try:
-        temp = float(latest_metrics["temperature"])
-        hum = float(latest_metrics["humidity"])
-        soil = float(latest_metrics["soil_moisture"])
-        light = float(latest_metrics["light_level"])
+        temp = float(temp_raw)
+        hum = float(hum_raw)
+        soil = float(soil_raw)
+        light = float(light_raw)
 
         save_metric_to_db(time_str, temp, hum, soil, light)
 
-        is_alert_time = is_hour_in_alert_range(now.hour, alert_start_hour, alert_end_hour)
+        is_alert_time = is_hour_in_alert_range(now.hour, start_h, end_h)
+        soil_msg = None
+        light_msg = None
 
-        if is_alert_time and soil < SOIL_CRITICAL_THRESHOLD:
-            if now - last_soil_alert > ALERT_COOLDOWN:
-                last_soil_alert = now
-                msg = (
-                    f"🚨 <b>Увага: Потрібен полив!</b>\n"
-                    f"Вологість ґрунту впала до <b>{soil}%</b>.\n"
-                    f"Час: {latest_metrics['last_updated']}"
-                )
-                send_telegram_alert(msg)
+        with state_lock:
+            if not is_alert_time:
+                last_soil_alert = datetime.min
+                last_light_alert = datetime.min
+            else:
+                if soil < SOIL_CRITICAL_THRESHOLD and (now - last_soil_alert > ALERT_COOLDOWN):
+                    last_soil_alert = now
+                    soil_msg = (
+                        f"🚨 <b>Увага: Потрібен полив!</b>\n"
+                        f"Вологість ґрунту впала до <b>{soil}%</b>.\n"
+                        f"Час: {time_str}"
+                    )
 
-        if is_alert_time and light < LIGHT_CRITICAL_THRESHOLD:
-            if now - last_light_alert > ALERT_COOLDOWN:
-                last_light_alert = now
-                msg = (
-                    f"☀️ <b>Увага: Недостатньо світла!</b>\n"
-                    f"Рівень освітленості: <b>{light}%</b>.\n"
-                    f"Переставте рослину або увімкніть фітолампу.\n"
-                    f"Час: {latest_metrics['last_updated']}"
-                )
-                send_telegram_alert(msg)
+                if light < LIGHT_CRITICAL_THRESHOLD and (now - last_light_alert > ALERT_COOLDOWN):
+                    last_light_alert = now
+                    light_msg = (
+                        f"☀️ <b>Увага: Недостатньо світла!</b>\n"
+                        f"Рівень освітленості: <b>{light}%</b>.\n"
+                        f"Переставте рослину або увімкніть фітолампу.\n"
+                        f"Час: {time_str}"
+                    )
+
+        if soil_msg:
+            send_telegram_alert(soil_msg)
+        if light_msg:
+            send_telegram_alert(light_msg)
 
     except (ValueError, TypeError):
         pass
@@ -315,7 +341,9 @@ def receive_metrics():
 
 @app.route('/api/metrics', methods=['GET'])
 def get_metrics():
-    return jsonify(latest_metrics), 200
+    with state_lock:
+        snapshot = dict(latest_metrics)
+    return jsonify(snapshot), 200
 
 @app.route('/api/history', methods=['GET'])
 def get_history():
@@ -328,9 +356,12 @@ def get_history():
 
 @app.route('/api/settings', methods=['GET'])
 def get_settings():
+    with state_lock:
+        start_h = alert_start_hour
+        end_h = alert_end_hour
     return jsonify({
-        "light_alert_start_hour": alert_start_hour,
-        "light_alert_end_hour": alert_end_hour
+        "light_alert_start_hour": start_h,
+        "light_alert_end_hour": end_h
     }), 200
 
 @app.route('/api/settings', methods=['POST'])
@@ -346,10 +377,14 @@ def update_settings():
         end_saved = 0 if end_h == 24 else end_h
         update_alert_hours_in_db(start_h, end_saved)
 
+        with state_lock:
+            cur_start = alert_start_hour
+            cur_end = alert_end_hour
+
         return jsonify({
             "status": "success",
-            "light_alert_start_hour": alert_start_hour,
-            "light_alert_end_hour": alert_end_hour
+            "light_alert_start_hour": cur_start,
+            "light_alert_end_hour": cur_end
         }), 200
     except (ValueError, TypeError):
         return jsonify({"error": "Некоректні дані"}), 400
