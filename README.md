@@ -106,50 +106,62 @@ def get_last_24h_aggregated_metrics():
 ```python
 @app.route('/api/metrics', methods=['POST'])
 def receive_metrics():
-    """Прийом телеметрії від мікроконтролера та оцінка порогів небезпеки."""
-    global latest_metrics, last_soil_alert, last_light_alert, alert_start_hour, alert_end_hour
-    data = request.get_json()
+    global last_soil_alert, last_light_alert
+    data = request.get_json() or {}
     now = datetime.now()
     time_str = now.strftime("%H:%M:%S")
 
-    latest_metrics["temperature"] = data.get("temperature", "--")
-    latest_metrics["humidity"] = data.get("humidity", "--")
-    latest_metrics["soil_moisture"] = data.get("soil_moisture", "--")
-    latest_metrics["light_level"] = data.get("light_level", "--")
-    latest_metrics["last_updated"] = time_str
+    with state_lock:
+        latest_metrics["temperature"] = data.get("temperature", "--")
+        latest_metrics["humidity"] = data.get("humidity", "--")
+        latest_metrics["soil_moisture"] = data.get("soil_moisture", "--")
+        latest_metrics["light_level"] = data.get("light_level", "--")
+        latest_metrics["last_updated"] = time_str
+        temp_raw = latest_metrics["temperature"]
+        hum_raw = latest_metrics["humidity"]
+        soil_raw = latest_metrics["soil_moisture"]
+        light_raw = latest_metrics["light_level"]
+        start_h = alert_start_hour
+        end_h = alert_end_hour
 
     try:
-        temp = float(latest_metrics["temperature"])
-        hum = float(latest_metrics["humidity"])
-        soil = float(latest_metrics["soil_moisture"])
-        light = float(latest_metrics["light_level"])
+        temp = float(temp_raw)
+        hum = float(hum_raw)
+        soil = float(soil_raw)
+        light = float(light_raw)
 
         save_metric_to_db(time_str, temp, hum, soil, light)
 
-        is_alert_time = is_hour_in_alert_range(now.hour, alert_start_hour, alert_end_hour)
+        is_alert_time = is_hour_in_alert_range(now.hour, start_h, end_h)
+        soil_msg = None
+        light_msg = None
 
-        # Перевірка критичного висихання ґрунту
-        if is_alert_time and soil < SOIL_CRITICAL_THRESHOLD:
-            if now - last_soil_alert > ALERT_COOLDOWN:
-                last_soil_alert = now
-                msg = (
-                    f"🚨 <b>Увага: Потрібен полив!</b>\n"
-                    f"Вологість ґрунту впала до <b>{soil}%</b>.\n"
-                    f"Час: {latest_metrics['last_updated']}"
-                )
-                send_telegram_alert(msg)
+        with state_lock:
+            if not is_alert_time:
+                last_soil_alert = datetime.min
+                last_light_alert = datetime.min
+            else:
+                if soil < SOIL_CRITICAL_THRESHOLD and (now - last_soil_alert > ALERT_COOLDOWN):
+                    last_soil_alert = now
+                    soil_msg = (
+                        f"🚨 <b>Увага: Потрібен полив!</b>\n"
+                        f"Вологість ґрунту впала до <b>{soil}%</b>.\n"
+                        f"Час: {time_str}"
+                    )
 
-        # Перевірка недостатності освітлення
-        if is_alert_time and light < LIGHT_CRITICAL_THRESHOLD:
-            if now - last_light_alert > ALERT_COOLDOWN:
-                last_light_alert = now
-                msg = (
-                    f"☀️ <b>Увага: Недостатньо світла!</b>\n"
-                    f"Рівень освітленості: <b>{light}%</b>.\n"
-                    f"Переставте рослину або увімкніть фітолампу.\n"
-                    f"Час: {latest_metrics['last_updated']}"
-                )
-                send_telegram_alert(msg)
+                if light < LIGHT_CRITICAL_THRESHOLD and (now - last_light_alert > ALERT_COOLDOWN):
+                    last_light_alert = now
+                    light_msg = (
+                        f"☀️ <b>Увага: Недостатньо світла!</b>\n"
+                        f"Рівень освітленості: <b>{light}%</b>.\n"
+                        f"Переставте рослину або увімкніть фітолампу.\n"
+                        f"Час: {time_str}"
+                    )
+
+        if soil_msg:
+            send_telegram_alert(soil_msg)
+        if light_msg:
+            send_telegram_alert(light_msg)
 
     except (ValueError, TypeError):
         pass
